@@ -115,6 +115,10 @@ const STEP_RUNS_SUB = gql`
       status
       output
       error
+      workflow_step {
+        step_type
+        step_order
+      }
     }
   }
 `;
@@ -168,19 +172,23 @@ function LoginScreen() {
 function CreateWorkflowForm({ orgId, userId, onCreated }) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
-  const [createWorkflow, { loading }] = useMutation(CREATE_WORKFLOW);
+  const [createWorkflow, { loading, error }] = useMutation(CREATE_WORKFLOW);
 
   const handleSubmit = async () => {
     if (!name.trim()) return;
-    await createWorkflow({
-      variables: {
-        org_id: orgId,
-        name,
-        description,
-        created_by: userId,
-        now: new Date().toISOString(),
-      },
-    });
+    try {
+      await createWorkflow({
+        variables: {
+          org_id: orgId,
+          name: name.trim(),
+          description,
+          created_by: userId,
+          now: new Date().toISOString(),
+        },
+      });
+    } catch {
+      return; // the error is shown below via the mutation's `error`
+    }
     setName("");
     setDescription("");
     onCreated();
@@ -204,6 +212,7 @@ function CreateWorkflowForm({ orgId, userId, onCreated }) {
       <button onClick={handleSubmit} disabled={loading || !name.trim()}>
         {loading ? "Creating..." : "Create Workflow"}
       </button>
+      {error && <p style={{ color: "red" }}>{error.message}</p>}
     </div>
   );
 }
@@ -222,14 +231,18 @@ function AddStepForm({ workflowId, currentStepCount, onAdded }) {
       return;
     }
 
-    await addStep({
-      variables: {
-        workflow_id: workflowId,
-        step_order: currentStepCount + 1,
-        step_type: stepType,
-        config: parsedConfig,
-      },
-    });
+    try {
+      await addStep({
+        variables: {
+          workflow_id: workflowId,
+          step_order: currentStepCount + 1,
+          step_type: stepType,
+          config: parsedConfig,
+        },
+      });
+    } catch {
+      return; // permission/validation errors are shown below via `error`
+    }
     setConfigText("{}");
     onAdded();
   };
@@ -272,11 +285,20 @@ function AddStepForm({ workflowId, currentStepCount, onAdded }) {
   );
 }
 
-function RunStatus({ runId }) {
+function RunStatus({ runId, canApprove }) {
   const { data, loading } = useSubscription(STEP_RUNS_SUB, {
     variables: { run_id: runId },
   });
-  const [approveStep] = useMutation(APPROVE_STEP);
+  const [approveStep, { loading: approving, error: approveError }] =
+    useMutation(APPROVE_STEP);
+
+  const handleApprove = async (stepRunId) => {
+    try {
+      await approveStep({ variables: { step_run_id: stepRunId } });
+    } catch {
+      // shown below via `approveError`
+    }
+  };
 
   if (loading) return <p>Loading run status...</p>;
 
@@ -293,6 +315,9 @@ function RunStatus({ runId }) {
             border: "1px solid #ddd",
           }}
         >
+          <span style={{ marginRight: 8 }}>
+            #{sr.workflow_step?.step_order} {sr.workflow_step?.step_type}
+          </span>
           <span
             style={{
               fontWeight: "bold",
@@ -308,17 +333,19 @@ function RunStatus({ runId }) {
           >
             {sr.status.toUpperCase()}
           </span>
-          {sr.status === "paused" && (
+          {sr.status === "paused" && canApprove && (
             <button
               style={{ marginLeft: 10 }}
-              onClick={() => approveStep({ variables: { step_run_id: sr.id } })}
+              disabled={approving}
+              onClick={() => handleApprove(sr.id)}
             >
-              Approve
+              {approving ? "Approving..." : "Approve"}
             </button>
           )}
           {sr.error && <p style={{ color: "red" }}>{sr.error}</p>}
         </div>
       ))}
+      {approveError && <p style={{ color: "red" }}>{approveError.message}</p>}
     </div>
   );
 }
@@ -336,6 +363,7 @@ function Dashboard() {
   const [selectedOrgId, setSelectedOrgId] = useState(null);
   const [activeRunId, setActiveRunId] = useState(null);
   const [activeWorkflowId, setActiveWorkflowId] = useState(null);
+  const [runError, setRunError] = useState(null);
 
   const myOrgs = orgsData?.org_members || [];
   const currentOrg = myOrgs.find((m) => m.org_id === selectedOrgId);
@@ -352,10 +380,16 @@ function Dashboard() {
   const [triggerRun] = useMutation(TRIGGER_RUN);
 
   const handleRun = async (workflowId) => {
-    const res = await triggerRun({ variables: { workflow_id: workflowId } });
-    setActiveRunId(res.data.triggerWorkflowRun.run_id);
-    setActiveWorkflowId(workflowId);
-    refetch();
+    setRunError(null);
+    try {
+      const res = await triggerRun({ variables: { workflow_id: workflowId } });
+      setActiveRunId(res.data.triggerWorkflowRun.run_id);
+      setActiveWorkflowId(workflowId);
+      refetch();
+    } catch (err) {
+      // e.g. quota exhausted, or caller is not owner/editor
+      setRunError({ workflowId, message: err.message });
+    }
   };
 
   if (orgsLoading) return <p>Loading orgs...</p>;
@@ -427,8 +461,15 @@ function Dashboard() {
             <button onClick={() => handleRun(wf.id)}>Run Workflow</button>
           )}
 
+          {runError?.workflowId === wf.id && (
+            <p style={{ color: "red" }}>{runError.message}</p>
+          )}
+
           {activeRunId && activeWorkflowId === wf.id && (
-            <RunStatus runId={activeRunId} />
+            <RunStatus
+              runId={activeRunId}
+              canApprove={currentOrg?.role !== "viewer"}
+            />
           )}
         </div>
       ))}

@@ -10,28 +10,23 @@ insert_permissions:
     permission:
       check:
         _or:
-          - _and:
-              - workflow:
-                  organization:
-                    org_members:
-                      user_id:
+          - workflow:
+              organization:
+                org_members:
+                  _and:
+                    - user_id:
                         _eq: X-Hasura-User-Id
-              - workflow:
-                  organization:
-                    org_members:
-                      role:
+                    - role:
                         _eq: owner
           - _and:
               - workflow:
                   organization:
                     org_members:
-                      user_id:
-                        _eq: X-Hasura-User-Id
-              - workflow:
-                  organization:
-                    org_members:
-                      role:
-                        _eq: editor
+                      _and:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - role:
+                            _eq: editor
               - trigger_type:
                   _neq: webhook
       columns:

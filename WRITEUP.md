@@ -50,3 +50,16 @@ Two issues were caught in a self-review pass after the initial build and correct
 - **Committed admin secret:** `hasura/config.yaml` had the project's Hasura admin secret checked into the repo. It's been removed from version control going forward (replaced with a secret-free `config.yaml.example` template, and `config.yaml` added to `.gitignore`). Because a file can still exist in earlier commits even after being removed later, the actual remediation is rotating the secret in the nhost dashboard — done separately from this code change, since editing a file doesn't erase git history.
 
 ---
+
+## Code-vs-Docs Audit Fixes
+
+A line-by-line audit of the code against the README found and fixed:
+
+- **Role checks matched different rows:** the `workflow_steps` / `workflow_triggers` insert permissions tested "user is a member" and "role is owner/editor" as two independent conditions, so a viewer could pass whenever *any* other member held that role. Both conditions now sit inside one `org_members` match.
+- **`org_usage_stats` permission:** the repo metadata still had the `_in: []` filter; it now uses the `org_members` relationship as described above.
+- **`workflows.created_by`** must equal the caller's id on insert.
+- **Approval lost the previous output:** a step after an approval gate received `{}`; it now receives the gate's input.
+- **Double approval** could resume a run twice; approval is now a conditional update (`409` if already approved).
+- **Webhook** now requires a registered `webhook` trigger (and its optional `secret`).
+- **Retries** are now recorded in `step_runs.attempt_count`; stuck runs are marked `failed` on unexpected errors.
+- **Migration** no longer contains `\restrict` lines or nhost-managed `auth`/`storage` objects, so it can be applied to a fresh project.

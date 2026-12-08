@@ -3,6 +3,7 @@ import { getMainDefinition } from '@apollo/client/utilities';
 import { GraphQLWsLink } from '@apollo/client/link/subscriptions';
 import { createClient } from 'graphql-ws';
 import { setContext } from '@apollo/client/link/context';
+import { GRAPHQL_HTTP_URL, GRAPHQL_WS_URL } from './config';
 
 let currentToken = null;
 
@@ -11,7 +12,7 @@ export function setApolloToken(token) {
 }
 
 const httpLink = new HttpLink({
-  uri: 'https://ppouljnhjstsyglhjsyl.hasura.ap-south-1.nhost.run/v1/graphql',
+  uri: GRAPHQL_HTTP_URL,
 });
 
 const authLink = setContext((_, { headers }) => ({
@@ -23,7 +24,7 @@ const authLink = setContext((_, { headers }) => ({
 
 const wsLink = new GraphQLWsLink(
   createClient({
-    url: 'wss://ppouljnhjstsyglhjsyl.hasura.ap-south-1.nhost.run/v1/graphql',
+    url: GRAPHQL_WS_URL,
     connectionParams: () => ({
       headers: currentToken ? { Authorization: `Bearer ${currentToken}` } : {},
     }),

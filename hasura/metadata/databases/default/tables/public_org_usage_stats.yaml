@@ -1,6 +1,16 @@
 table:
   name: org_usage_stats
   schema: public
+array_relationships:
+  - name: org_members
+    using:
+      manual_configuration:
+        column_mapping:
+          org_id: org_id
+        insertion_order: null
+        remote_table:
+          name: org_members
+          schema: public
 select_permissions:
   - role: user
     permission:
@@ -12,6 +22,7 @@ select_permissions:
         - org_name
         - org_id
       filter:
-        org_id:
-          _in: []
+        org_members:
+          user_id:
+            _eq: X-Hasura-User-Id
     comment: ""
