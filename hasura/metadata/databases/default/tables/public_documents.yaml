@@ -1,0 +1,63 @@
+table:
+  name: documents
+  schema: public
+object_relationships:
+  - name: organization
+    using:
+      foreign_key_constraint_on: org_id
+  - name: user
+    using:
+      foreign_key_constraint_on: created_by
+insert_permissions:
+  - role: user
+    permission:
+      check:
+        _and:
+          - created_by:
+              _eq: X-Hasura-User-Id
+          - organization:
+              org_members:
+                _and:
+                  - user_id:
+                      _eq: X-Hasura-User-Id
+                  - role:
+                      _in:
+                        - owner
+                        - editor
+      columns:
+        - content
+        - created_by
+        - name
+        - org_id
+    comment: ""
+select_permissions:
+  - role: user
+    permission:
+      columns:
+        - char_count
+        - content
+        - created_at
+        - created_by
+        - id
+        - name
+        - org_id
+      filter:
+        organization:
+          org_members:
+            user_id:
+              _eq: X-Hasura-User-Id
+    comment: ""
+delete_permissions:
+  - role: user
+    permission:
+      filter:
+        organization:
+          org_members:
+            _and:
+              - user_id:
+                  _eq: X-Hasura-User-Id
+              - role:
+                  _in:
+                    - owner
+                    - editor
+    comment: ""
