@@ -115,6 +115,12 @@ const STEP_RUNS_SUB = gql`
       status
       output
       error
+      attempt_count
+      latency_ms
+      prompt_tokens
+      completion_tokens
+      total_tokens
+      model
       workflow_step {
         step_type
         step_order
@@ -122,6 +128,48 @@ const STEP_RUNS_SUB = gql`
     }
   }
 `;
+
+const GET_DOCUMENTS = gql`
+  query GetDocuments($org_id: uuid!) {
+    documents(where: { org_id: { _eq: $org_id } }, order_by: { created_at: desc }) {
+      id
+      name
+      char_count
+      created_at
+    }
+  }
+`;
+
+const ADD_DOCUMENT = gql`
+  mutation AddDocument($org_id: uuid!, $name: String!, $content: String!, $created_by: uuid!) {
+    insert_documents_one(
+      object: { org_id: $org_id, name: $name, content: $content, created_by: $created_by }
+    ) {
+      id
+    }
+  }
+`;
+
+const DELETE_DOCUMENT = gql`
+  mutation DeleteDocument($id: uuid!) {
+    delete_documents_by_pk(id: $id) {
+      id
+    }
+  }
+`;
+
+const MAX_DOC_CHARS = 100000;
+
+const STEP_TEMPLATES = {
+  llm_call: '{"prompt":"Summarize the input in one sentence."}',
+  rag_query: '{"question":"What is the refund policy?","top_k":3}',
+  http_request: '{"url":"https://api.github.com/zen","method":"GET"}',
+  conditional_branch:
+    '{"field":"text","condition":"refund","if_true":"escalate","if_false":"close"}',
+  approval_gate: "{}",
+  db_write: "{}",
+  notify: '{"message":"Workflow finished"}',
+};
 
 function LoginScreen() {
   const [email, setEmail] = useState("");
@@ -187,7 +235,7 @@ function CreateWorkflowForm({ orgId, userId, onCreated }) {
         },
       });
     } catch {
-      return; // the error is shown below via the mutation's `error`
+      return;
     }
     setName("");
     setDescription("");
@@ -219,7 +267,7 @@ function CreateWorkflowForm({ orgId, userId, onCreated }) {
 
 function AddStepForm({ workflowId, currentStepCount, onAdded }) {
   const [stepType, setStepType] = useState("llm_call");
-  const [configText, setConfigText] = useState("{}");
+  const [configText, setConfigText] = useState(STEP_TEMPLATES.llm_call);
   const [addStep, { loading, error }] = useMutation(ADD_STEP);
 
   const handleSubmit = async () => {
@@ -241,9 +289,9 @@ function AddStepForm({ workflowId, currentStepCount, onAdded }) {
         },
       });
     } catch {
-      return; // permission/validation errors are shown below via `error`
+      return;
     }
-    setConfigText("{}");
+    setConfigText(STEP_TEMPLATES[stepType] || "{}");
     onAdded();
   };
 
@@ -260,27 +308,177 @@ function AddStepForm({ workflowId, currentStepCount, onAdded }) {
       <div style={{ marginTop: 8 }}>
         <select
           value={stepType}
-          onChange={(e) => setStepType(e.target.value)}
+          onChange={(e) => {
+            setStepType(e.target.value);
+            setConfigText(STEP_TEMPLATES[e.target.value] || "{}");
+          }}
           style={{ marginRight: 8, padding: 4 }}
         >
           <option value="llm_call">llm_call</option>
+          <option value="rag_query">rag_query</option>
           <option value="http_request">http_request</option>
           <option value="conditional_branch">conditional_branch</option>
           <option value="approval_gate">approval_gate</option>
           <option value="db_write">db_write</option>
           <option value="notify">notify</option>
         </select>
-        <input
+        <textarea
           placeholder='Config JSON, e.g. {"prompt":"hello"}'
           value={configText}
+          rows={3}
           onChange={(e) => setConfigText(e.target.value)}
-          style={{ width: "50%", padding: 4, marginRight: 8 }}
+          style={{ width: "50%", padding: 4, marginRight: 8, verticalAlign: "top" }}
         />
         <button onClick={handleSubmit} disabled={loading}>
           {loading ? "Adding..." : "Add Step"}
         </button>
       </div>
       {error && <p style={{ color: "red" }}>{error.message}</p>}
+    </div>
+  );
+}
+
+function StepDetails({ sr }) {
+  const out = sr.output || {};
+  const preview =
+    out.answer || out.text || (out.json ? JSON.stringify(out.json) : null);
+  const flags = out.guardrail?.flags || [];
+  const hasMetrics = sr.latency_ms !== null && sr.latency_ms !== undefined;
+  return (
+    <div style={{ fontSize: 13, color: "#444", marginTop: 4 }}>
+      {hasMetrics && (
+        <div>
+          {sr.latency_ms} ms
+          {sr.total_tokens !== null && sr.total_tokens !== undefined
+            ? ` · ${sr.total_tokens} tokens (in ${sr.prompt_tokens} / out ${sr.completion_tokens})`
+            : ""}
+          {sr.model ? ` · ${sr.model}` : ""}
+          {sr.attempt_count > 1 ? ` · ${sr.attempt_count} attempts` : ""}
+        </div>
+      )}
+      {preview && sr.status === "succeeded" && (
+        <div style={{ whiteSpace: "pre-wrap" }}>
+          {String(preview).slice(0, 400)}
+        </div>
+      )}
+      {out.tool_calls?.length > 0 && (
+        <div>Tools used: {out.tool_calls.map((t) => t.name).join(", ")}</div>
+      )}
+      {out.sources?.length > 0 && (
+        <div>
+          Sources:{" "}
+          {out.sources
+            .filter((s) => s.cited)
+            .map((s) => `${s.document} #${s.chunk}`)
+            .join(", ") || "none cited"}
+        </div>
+      )}
+      {flags.length > 0 && (
+        <div style={{ color: "darkorange" }}>
+          Guardrail flags: {flags.join(", ")}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DocumentsPanel({ orgId, userId, canEdit }) {
+  const { data, refetch } = useQuery(GET_DOCUMENTS, {
+    variables: { org_id: orgId },
+  });
+  const [addDocument, { loading, error }] = useMutation(ADD_DOCUMENT);
+  const [deleteDocument, { error: deleteError }] = useMutation(DELETE_DOCUMENT);
+  const [name, setName] = useState("");
+  const [content, setContent] = useState("");
+  const [fileError, setFileError] = useState(null);
+
+  const handleFile = async (e) => {
+    const file = e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    setFileError(null);
+    if (!/\.(txt|md|csv|json)$/i.test(file.name)) {
+      setFileError("Only .txt, .md, .csv or .json files are supported.");
+      return;
+    }
+    const text = await file.text();
+    if (text.length > MAX_DOC_CHARS) {
+      setFileError(`File is too large (max ${MAX_DOC_CHARS.toLocaleString()} characters).`);
+      return;
+    }
+    setName(file.name);
+    setContent(text);
+  };
+
+  const handleSave = async () => {
+    if (!name.trim() || !content.trim()) return;
+    if (content.length > MAX_DOC_CHARS) {
+      setFileError(`Text is too long (max ${MAX_DOC_CHARS.toLocaleString()} characters).`);
+      return;
+    }
+    setFileError(null);
+    try {
+      await addDocument({
+        variables: { org_id: orgId, name: name.trim(), content, created_by: userId },
+      });
+    } catch {
+      return;
+    }
+    setName("");
+    setContent("");
+    refetch();
+  };
+
+  const handleDelete = async (id) => {
+    try {
+      await deleteDocument({ variables: { id } });
+      refetch();
+    } catch {
+      // shown below via `deleteError`
+    }
+  };
+
+  return (
+    <div style={{ background: "#f0f0f0", padding: 10, marginBottom: 20 }}>
+      <strong>Documents (searched by rag_query steps)</strong>
+      {data?.documents.length === 0 && <p>No documents uploaded yet.</p>}
+      {data?.documents.map((d) => (
+        <div key={d.id} style={{ fontSize: 14, margin: "4px 0" }}>
+          {d.name} — {d.char_count.toLocaleString()} chars{" "}
+          <code style={{ fontSize: 11 }}>{d.id}</code>
+          {canEdit && (
+            <button style={{ marginLeft: 8 }} onClick={() => handleDelete(d.id)}>
+              Delete
+            </button>
+          )}
+        </div>
+      ))}
+      {canEdit && (
+        <div style={{ marginTop: 8 }}>
+          <input type="file" accept=".txt,.md,.csv,.json" onChange={handleFile} />
+          <div style={{ marginTop: 6 }}>
+            <input
+              placeholder="Document name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              style={{ padding: 4, marginRight: 8 }}
+            />
+            <button onClick={handleSave} disabled={loading}>
+              {loading ? "Saving..." : "Save document"}
+            </button>
+          </div>
+          <textarea
+            placeholder="…or paste text here"
+            value={content}
+            rows={4}
+            onChange={(e) => setContent(e.target.value)}
+            style={{ width: "100%", marginTop: 6, padding: 4, boxSizing: "border-box" }}
+          />
+        </div>
+      )}
+      {(fileError || error || deleteError) && (
+        <p style={{ color: "red" }}>{fileError || (error || deleteError).message}</p>
+      )}
     </div>
   );
 }
@@ -343,6 +541,7 @@ function RunStatus({ runId, canApprove }) {
             </button>
           )}
           {sr.error && <p style={{ color: "red" }}>{sr.error}</p>}
+          <StepDetails sr={sr} />
         </div>
       ))}
       {approveError && <p style={{ color: "red" }}>{approveError.message}</p>}
@@ -387,7 +586,6 @@ function Dashboard() {
       setActiveWorkflowId(workflowId);
       refetch();
     } catch (err) {
-      // e.g. quota exhausted, or caller is not owner/editor
       setRunError({ workflowId, message: err.message });
     }
   };
@@ -431,6 +629,15 @@ function Dashboard() {
           orgId={selectedOrgId}
           userId={userId}
           onCreated={refetch}
+        />
+      )}
+
+      {currentOrg && (
+        <DocumentsPanel
+          key={selectedOrgId}
+          orgId={selectedOrgId}
+          userId={userId}
+          canEdit={currentOrg.role !== "viewer"}
         />
       )}
 

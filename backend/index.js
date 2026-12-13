@@ -3,6 +3,9 @@ const crypto = require('crypto');
 const express = require('express');
 const fetch = require('node-fetch');
 const cors = require('cors');
+const { withRetry } = require('./retry');
+const { runLlmCall, runRagQuery } = require('./llmSteps');
+const { getSettings } = require('./gemini');
 
 const app = express();
 app.use(cors());
@@ -16,7 +19,6 @@ if (!HASURA_ENDPOINT || !ADMIN_SECRET) {
   console.warn('WARNING: HASURA_GRAPHQL_ENDPOINT and/or HASURA_ADMIN_SECRET is not set — Hasura calls will fail.');
 }
 
-// Helper: run any GraphQL query/mutation against Hasura as admin
 async function hasuraRequest(query, variables) {
   const res = await fetch(HASURA_ENDPOINT, {
     method: 'POST',
@@ -34,53 +36,11 @@ async function hasuraRequest(query, variables) {
   return json.data;
 }
 
-app.get('/health', (req, res) => res.json({ status: 'ok' }));
+app.get('/health', (req, res) => {
+  const llm = getSettings();
+  res.json({ status: 'ok', llm: { provider: llm.provider, model: llm.model, configured: llm.provider === 'mock' || Boolean(llm.apiKey) } });
+});
 
-// ---------------------------------------------------------------------------
-// Step executors
-// ---------------------------------------------------------------------------
-
-// Generic retry wrapper — tries once, retries once more on failure.
-// Resolves to { value, attempts } so the attempt count can be stored on step_runs;
-// on final failure the thrown error carries `attempts`.
-async function withRetry(fn, retries = 1) {
-  let lastErr;
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      return { value: await fn(), attempts: attempt + 1 };
-    } catch (err) {
-      lastErr = err;
-      console.warn(`Attempt ${attempt + 1} failed:`, err.message);
-    }
-  }
-  lastErr.attempts = retries + 1;
-  throw lastErr;
-}
-
-// llm_call — stubbed with a disclosed artificial delay in place of a real LLM API call
-// (see README: free-tier LLM API access was unavailable during the assignment window).
-// Swapping in a real provider means replacing the body of this function with an
-// actual fetch() to the provider's completion endpoint.
-async function runLlmCall(config, previousOutput) {
-  return withRetry(async () => {
-    const prompt = config.prompt || (previousOutput?.text) || 'Say hello';
-
-    // Simulate real API latency
-    await new Promise(resolve => setTimeout(resolve, 1500));
-
-    const lower = String(prompt).toLowerCase();
-    let responseText;
-    if (lower.includes('refund')) {
-      responseText = 'This appears to be a refund request due to a damaged product. Recommending escalation for manual approval.';
-    } else {
-      responseText = `Processed request: "${prompt}". No special action needed.`;
-    }
-
-    return { text: responseText };
-  }, 1);
-}
-
-// Basic guard so http_request steps cannot be pointed at internal/loopback addresses.
 function assertPublicHttpUrl(rawUrl) {
   let parsed;
   try {
@@ -108,7 +68,6 @@ function assertPublicHttpUrl(rawUrl) {
   }
 }
 
-// http_request — generic call to any external API (10s timeout per attempt)
 async function runHttpRequest(config) {
   assertPublicHttpUrl(config.url);
   return withRetry(async () => {
@@ -130,35 +89,26 @@ async function runHttpRequest(config) {
   }, 1);
 }
 
-// db_write — saves the previous step's result. Returns what would be persisted;
-// a target-table insert keyed off config.table would replace this in a full build.
 async function runDbWrite(config, previousOutput) {
   return { saved: true, data: previousOutput };
 }
 
-// notify — Slack/email alert, stubbed as a console log. Real Slack/email delivery
-// would swap this for a webhook POST or an email-provider API call.
 async function runNotify(config, previousOutput) {
   console.log('NOTIFY:', config.message || 'Workflow notification', previousOutput);
   return { notified: true };
 }
 
-// conditional_branch — if/else based on previous step's output.
-// Evaluates the condition and records which branch applies; execution continues
-// with the next step in order (see README "Known limitations").
 function runConditionalBranch(config, previousOutput) {
   const field = config.field || 'text';
-  const value = previousOutput?.[field];
+  const value = String(field).split('.').reduce((o, k) => (o === null || o === undefined ? undefined : o[k]), previousOutput);
+  const asText = value !== null && typeof value === 'object' ? JSON.stringify(value) : value;
   const matches =
     Boolean(config.condition) &&
-    value !== undefined && value !== null &&
-    String(value).includes(config.condition);
+    asText !== undefined && asText !== null &&
+    String(asText).includes(config.condition);
   return { branch: matches ? (config.if_true || 'true_branch') : (config.if_false || 'false_branch') };
 }
 
-// ---------------------------------------------------------------------------
-// Execution engine (shared by first run and resume-after-approval)
-// ---------------------------------------------------------------------------
 
 const GET_WORKFLOW_STEPS = `
   query GetWorkflowSteps($workflow_id: uuid!) {
@@ -182,8 +132,20 @@ async function failRun(runId) {
   `, { id: runId, completed_at: new Date().toISOString() });
 }
 
-// Runs `steps` in order starting from `previousOutput`. Pauses (and returns) on an
-// approval_gate; otherwise marks the run completed and counts it against quota.
+function stepMetrics(latencyMs, usage, model) {
+  return {
+    latency_ms: Math.round(latencyMs),
+    prompt_tokens: usage ? usage.prompt_tokens : null,
+    completion_tokens: usage ? usage.completion_tokens : null,
+    total_tokens: usage ? usage.total_tokens : null,
+    model: model || null,
+  };
+}
+
+function logStepMetrics(entry) {
+  console.log('STEP_METRICS', JSON.stringify(entry));
+}
+
 async function runSteps({ orgId, runId, steps, previousOutput }) {
   for (const step of steps) {
     const stepRunResult = await hasuraRequest(`
@@ -203,23 +165,25 @@ async function runSteps({ orgId, runId, steps, previousOutput }) {
     });
     const stepRunId = stepRunResult.insert_step_runs_one.id;
 
+    const startedAt = Date.now();
     try {
-      let output;
-      let attempts = 1;
+      let result;
 
       if (step.step_type === 'llm_call') {
-        ({ value: output, attempts } = await runLlmCall(step.config, previousOutput));
+        result = await runLlmCall(step.config, previousOutput);
+      } else if (step.step_type === 'rag_query') {
+        result = await runRagQuery(step.config, previousOutput, { orgId, hasuraRequest });
       } else if (step.step_type === 'http_request') {
-        ({ value: output, attempts } = await runHttpRequest(step.config));
+        const r = await runHttpRequest(step.config);
+        result = { output: r.value, attempts: r.attempts };
       } else if (step.step_type === 'db_write') {
-        output = await runDbWrite(step.config, previousOutput);
+        result = { output: await runDbWrite(step.config, previousOutput) };
       } else if (step.step_type === 'notify') {
-        output = await runNotify(step.config, previousOutput);
+        result = { output: await runNotify(step.config, previousOutput) };
       } else if (step.step_type === 'conditional_branch') {
-        output = runConditionalBranch(step.config, previousOutput);
+        result = { output: runConditionalBranch(step.config, previousOutput) };
       } else if (step.step_type === 'approval_gate') {
-        // Pause here and stop the loop — no step_runs rows exist yet for anything
-        // after this step. approveStep resumes from this point.
+
         await hasuraRequest(`
           mutation PauseStepRun($id: uuid!) {
             update_step_runs_by_pk(pk_columns: { id: $id }, _set: { status: "paused" }) { id }
@@ -238,27 +202,52 @@ async function runSteps({ orgId, runId, steps, previousOutput }) {
         throw new Error(`Unknown step type: ${step.step_type}`);
       }
 
+      const metrics = stepMetrics(Date.now() - startedAt, result.usage, result.model);
       await hasuraRequest(`
-        mutation SucceedStepRun($id: uuid!, $output: jsonb!, $attempts: Int!) {
-          update_step_runs_by_pk(pk_columns: { id: $id }, _set: { status: "succeeded", output: $output, attempt_count: $attempts }) { id }
+        mutation SucceedStepRun(
+          $id: uuid!, $output: jsonb!, $attempts: Int!,
+          $latency_ms: Int, $prompt_tokens: Int, $completion_tokens: Int, $total_tokens: Int, $model: String
+        ) {
+          update_step_runs_by_pk(pk_columns: { id: $id }, _set: {
+            status: "succeeded", output: $output, attempt_count: $attempts,
+            latency_ms: $latency_ms, prompt_tokens: $prompt_tokens,
+            completion_tokens: $completion_tokens, total_tokens: $total_tokens, model: $model
+          }) { id }
         }
-      `, { id: stepRunId, output, attempts });
+      `, { id: stepRunId, output: result.output, attempts: result.attempts || 1, ...metrics });
+      logStepMetrics({ runId, stepId: step.id, stepType: step.step_type, status: 'succeeded', ...metrics });
 
-      previousOutput = output;
+      previousOutput = result.output;
 
     } catch (stepErr) {
       console.error('Step failed:', step.id, stepErr.message);
+      const metrics = stepMetrics(Date.now() - startedAt, stepErr.usage, null);
       await hasuraRequest(`
-        mutation FailStepRun($id: uuid!, $error: String!, $attempts: Int!) {
-          update_step_runs_by_pk(pk_columns: { id: $id }, _set: { status: "failed", error: $error, attempt_count: $attempts }) { id }
+        mutation FailStepRun(
+          $id: uuid!, $error: String!, $attempts: Int!,
+          $latency_ms: Int, $prompt_tokens: Int, $completion_tokens: Int, $total_tokens: Int
+        ) {
+          update_step_runs_by_pk(pk_columns: { id: $id }, _set: {
+            status: "failed", error: $error, attempt_count: $attempts,
+            latency_ms: $latency_ms, prompt_tokens: $prompt_tokens,
+            completion_tokens: $completion_tokens, total_tokens: $total_tokens
+          }) { id }
         }
-      `, { id: stepRunId, error: stepErr.message, attempts: stepErr.attempts || 1 });
+      `, {
+        id: stepRunId,
+        error: String(stepErr.message).slice(0, 1000),
+        attempts: stepErr.attempts || 1,
+        latency_ms: metrics.latency_ms,
+        prompt_tokens: metrics.prompt_tokens,
+        completion_tokens: metrics.completion_tokens,
+        total_tokens: metrics.total_tokens,
+      });
+      logStepMetrics({ runId, stepId: step.id, stepType: step.step_type, status: 'failed', ...metrics, error: stepErr.message });
       await failRun(runId);
       return;
     }
   }
 
-  // Every step succeeded — mark the run completed and count it against quota.
   await hasuraRequest(`
     mutation CompleteRun($id: uuid!, $completed_at: timestamptz!) {
       update_workflow_runs_by_pk(pk_columns: { id: $id }, _set: { status: "completed", completed_at: $completed_at }) { id }
@@ -272,8 +261,6 @@ async function runSteps({ orgId, runId, steps, previousOutput }) {
   `, { org_id: orgId });
 }
 
-// Background wrapper: if anything unexpected throws (e.g. Hasura unreachable mid-run),
-// mark the run failed instead of leaving it stuck in "running".
 function runInBackground(label, runId, promise) {
   promise.catch(async (err) => {
     console.error(`${label} error:`, err);
@@ -295,8 +282,6 @@ async function resumeWorkflowSteps(workflowId, runId, approvedStepRunId) {
   const data = await hasuraRequest(GET_WORKFLOW_STEPS, { workflow_id: workflowId });
   const wf = data.workflows_by_pk;
 
-  // Find the approved step so we know where to resume from, and what input it
-  // received — an approval gate passes the previous step's output straight through.
   const approvedData = await hasuraRequest(`
     query GetApprovedStep($id: uuid!) {
       step_runs_by_pk(id: $id) {
@@ -311,7 +296,7 @@ async function resumeWorkflowSteps(workflowId, runId, approvedStepRunId) {
   if (approvedIndex === -1) {
     throw new Error('Approved step no longer exists in this workflow');
   }
-  const remainingSteps = wf.workflow_steps.slice(approvedIndex + 1); // everything AFTER the approved step
+  const remainingSteps = wf.workflow_steps.slice(approvedIndex + 1);
 
   await runSteps({
     orgId: wf.org_id,
@@ -321,9 +306,6 @@ async function resumeWorkflowSteps(workflowId, runId, approvedStepRunId) {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Hasura Action: triggerWorkflowRun
-// ---------------------------------------------------------------------------
 
 app.post('/trigger-workflow-run', async (req, res) => {
   try {
@@ -336,9 +318,6 @@ app.post('/trigger-workflow-run', async (req, res) => {
 
     console.log('Trigger requested for workflow:', workflow_id, 'by user:', callerUserId);
 
-    // Layer 2 gating: re-check role and quota here rather than trusting Hasura's
-    // Layer 1 row permissions alone — this Action is a second, independent
-    // authorization boundary against cross-org access.
     const checkQuery = `
       query CheckAccess($workflow_id: uuid!, $user_id: uuid!) {
         workflows_by_pk(id: $workflow_id) {
@@ -378,8 +357,6 @@ app.post('/trigger-workflow-run', async (req, res) => {
     const runResult = await hasuraRequest(createRunMutation, { workflow_id, triggered_by: callerUserId });
     const runId = runResult.insert_workflow_runs_one.id;
 
-    // Respond immediately so the frontend gets run_id right away; step execution
-    // continues in the background and its progress is picked up via subscription.
     res.json({ run_id: runId, status: 'running' });
 
     runInBackground('Background execution', runId, executeWorkflowSteps(workflow_id, runId));
@@ -390,9 +367,6 @@ app.post('/trigger-workflow-run', async (req, res) => {
   }
 });
 
-// ---------------------------------------------------------------------------
-// Hasura Action: approveStep
-// ---------------------------------------------------------------------------
 
 app.post('/approve-step', async (req, res) => {
   try {
@@ -403,8 +377,6 @@ app.post('/approve-step', async (req, res) => {
       return res.status(401).json({ message: 'Not authenticated' });
     }
 
-    // Layer 2 gating: this is a mid-execution decision, not a plain row read/write,
-    // so the approver's role is checked here rather than relying on a select permission.
     const getStepQuery = `
       query GetStepRun($id: uuid!, $user_id: uuid!) {
         step_runs_by_pk(id: $id) {
@@ -440,8 +412,6 @@ app.post('/approve-step', async (req, res) => {
       return res.status(400).json({ message: 'This step is not awaiting approval' });
     }
 
-    // Conditional update (status must still be "paused") so a double click or two
-    // simultaneous approvals cannot resume the same run twice.
     const approveResult = await hasuraRequest(`
       mutation ApproveStepRun($id: uuid!, $approved_by: uuid!, $approved_at: timestamptz!) {
         update_step_runs(
@@ -464,7 +434,6 @@ app.post('/approve-step', async (req, res) => {
 
     res.json({ success: true, message: 'Step approved, resuming run' });
 
-    // Resume in the background; progress is picked up via the live subscription.
     runInBackground('Background resume', runId, resumeWorkflowSteps(stepRun.workflow_run.workflow_id, runId, step_run_id));
 
   } catch (err) {
@@ -473,19 +442,12 @@ app.post('/approve-step', async (req, res) => {
   }
 });
 
-// ---------------------------------------------------------------------------
-// Public webhook trigger
-// ---------------------------------------------------------------------------
 
 function secretsMatch(provided, expected) {
   const a = Buffer.from(String(provided || ''));
   const b = Buffer.from(String(expected));
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
-
-// Public webhook trigger — no user session, uses the workflow's org owner as the acting identity.
-// The workflow must have a `webhook` row in workflow_triggers; if that row's config
-// contains a `secret`, callers must send it in the `x-webhook-secret` header.
 app.post('/webhook-trigger/:workflow_id', async (req, res) => {
   try {
     const { workflow_id } = req.params;
@@ -507,7 +469,6 @@ app.post('/webhook-trigger/:workflow_id', async (req, res) => {
         }
       }
     `;
-    // Malformed (non-UUID) ids make Hasura reject the query — treat as not found.
     let data;
     try {
       data = await hasuraRequest(wfQuery, { workflow_id });

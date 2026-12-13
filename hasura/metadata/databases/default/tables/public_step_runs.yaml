@@ -16,7 +16,12 @@ select_permissions:
     permission:
       columns:
         - attempt_count
+        - completion_tokens
         - input
+        - latency_ms
+        - model
+        - prompt_tokens
+        - total_tokens
         - output
         - error
         - status
