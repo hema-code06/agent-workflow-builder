@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import {
   useAuthenticationStatus,
   useSignInEmailPassword,
@@ -559,22 +559,36 @@ function Dashboard() {
     loading: orgsLoading,
     error: orgsError,
   } = useQuery(GET_MY_ORGS);
-  const [selectedOrgId, setSelectedOrgId] = useState(null);
+  const [pickedOrgId, setPickedOrgId] = useState(null);
   const [activeRunId, setActiveRunId] = useState(null);
   const [activeWorkflowId, setActiveWorkflowId] = useState(null);
   const [runError, setRunError] = useState(null);
 
   const myOrgs = orgsData?.org_members || [];
+  // open the first organization by default; a click on another one overrides it
+  const selectedOrgId = pickedOrgId ?? myOrgs[0]?.org_id ?? null;
   const currentOrg = myOrgs.find((m) => m.org_id === selectedOrgId);
 
   const {
     data: workflowsData,
     loading: wfLoading,
     refetch,
+    startPolling,
+    stopPolling,
   } = useQuery(GET_WORKFLOWS, {
     variables: { org_id: selectedOrgId },
     skip: !selectedOrgId,
   });
+
+  // keep "Last run" fresh (for owners, editors and viewers) while any run is in progress
+  const hasActiveRun = workflowsData?.workflows.some((w) =>
+    ["running", "paused"].includes(w.workflow_runs[0]?.status)
+  );
+  useEffect(() => {
+    if (hasActiveRun) startPolling(3000);
+    else stopPolling();
+    return () => stopPolling();
+  }, [hasActiveRun, startPolling, stopPolling]);
 
   const [triggerRun] = useMutation(TRIGGER_RUN);
 
@@ -606,7 +620,7 @@ function Dashboard() {
         {myOrgs.map((m) => (
           <button
             key={m.org_id}
-            onClick={() => setSelectedOrgId(m.org_id)}
+            onClick={() => setPickedOrgId(m.org_id)}
             style={{
               marginLeft: 8,
               fontWeight: selectedOrgId === m.org_id ? "bold" : "normal",
@@ -621,6 +635,12 @@ function Dashboard() {
         <p>
           Quota: {currentOrg.organization.quota_used} /{" "}
           {currentOrg.organization.quota_limit}
+        </p>
+      )}
+
+      {currentOrg?.role === "viewer" && (
+        <p style={{ color: "#555" }}>
+          You have view-only access to this organization.
         </p>
       )}
 
