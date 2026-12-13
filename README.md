@@ -30,7 +30,7 @@
 
 ### 🧠 LLM calls (Gemini)
 
-`llm_call` talks to the Gemini API (`gemini-2.5-flash` by default). The API key lives **only in the server's environment variables**.
+`llm_call` talks to the Gemini API (`gemini-3.5-flash-lite` by default).
 
 ```json
 {
@@ -123,7 +123,7 @@ A user can belong to several organizations with a different role in each, and on
 | nhost (Postgres + Hasura + Auth) | Database, GraphQL API and authentication |
 | Hasura GraphQL Engine | Schema, relationships, row permissions and Actions |
 | Node.js and Express | Action handler that executes workflow steps |
-| Google Gemini API (REST) | `llm_call` and `rag_query` (free tier, `gemini-2.5-flash` by default) |
+| Google Gemini API (REST) | `llm_call` and `rag_query` (free tier, `gemini-3.5-flash-lite` by default) |
 | node-fetch | Calls to Hasura, Gemini and `http_request` targets |
 | BM25 retrieval (built in) | Keyword ranking of document chunks for RAG |
 | dotenv and cors | Environment variables, cross-origin access |
@@ -172,20 +172,6 @@ The backend is split into small modules: `gemini.js` (API client: timeout, retry
 
 The run id is returned immediately; steps execute in the background. If something unexpected fails mid-run, the run is marked `failed` instead of staying stuck on `running`.
 
-### 🗄️ Database tables
-
-| Table | Purpose |
-| --- | --- |
-| `organizations` | Name plus `quota_limit` / `quota_used` |
-| `org_members` | (user, org, role) join table |
-| `workflows` | Workflows belonging to an org |
-| `workflow_steps` | Ordered steps (`step_order`, `step_type`, JSONB `config`) |
-| `workflow_triggers` | Trigger definitions (`manual`, `webhook`) |
-| `workflow_runs` | One row per execution, with status and timestamps |
-| `step_runs` | Per-step status, input, output, error, `attempt_count`, `latency_ms`, token counts, `model`, `approved_by` / `approved_at` |
-| `documents` | Text uploaded per organization (name, content, `char_count`) for `rag_query` |
-| `org_usage_stats` (view) | Total and completed runs per organization |
-
 See `WRITEUP.md` for the full schema and permission reasoning.
 
 ## 🔧 Local setup
@@ -210,12 +196,12 @@ cd ../frontend && npm install
 HASURA_GRAPHQL_ENDPOINT=https://<your-subdomain>.hasura.<your-region>.nhost.run/v1/graphql
 HASURA_ADMIN_SECRET=<your nhost admin secret>
 GEMINI_API_KEY=<your gemini api key>
-GEMINI_MODEL=gemini-2.5-flash        # optional
-# LLM_PROVIDER=mock                  # optional: offline mode, no key needed
+GEMINI_MODEL=gemini-3.5-flash-lite        
+# LLM_PROVIDER=mock                 
 PORT=4000
 ```
 
-`GEMINI_API_KEY` is read only by the backend (the older name `LLM_API_KEY` also works) and must never go into the frontend or the repo. `backend/.env.example` lists the variables.
+`GEMINI_API_KEY` is read only by the backend and must never go into the frontend or the repo. `backend/.env.example` lists the variables.
 
 `frontend/.env` (optional — without it the demo project is used):
 
@@ -318,7 +304,7 @@ curl -X POST https://agent-workflow-builder.onrender.com/webhook-trigger/<workfl
 - `http_request` accepts only `http`/`https` URLs and blocks loopback and private addresses.
 - Webhook runs require a registered `webhook` trigger and, if configured, a matching secret (compared in constant time).
 - Approvals are conditional on the step still being paused, so a run cannot be resumed twice.
-- Prompt-injection guardrails isolate and scan untrusted input and check model output (see [Prompt-injection guardrails](#-prompt-injection-guardrails)).
+- Prompt-injection guardrails isolate and scan untrusted input and check model output.
 - Documents are scoped to the organization: members can read them, only owners and editors can add or delete them, and `created_by` must be the caller.
 
 ## ⏳ Known limitations
@@ -329,6 +315,7 @@ curl -X POST https://agent-workflow-builder.onrender.com/webhook-trigger/<workfl
 - Quota is checked before a run and increased when it completes, so simultaneous runs can slightly exceed the limit.
 - The webhook URL is public: without a `secret` in the trigger config, anyone who knows the workflow id can start a run.
 - The private-address check on `http_request` is name/IP based and does not defend against DNS rebinding.
+- Google retires Gemini model names over time (`gemini-2.5-flash` is no longer offered to new users); if a step fails with "model was not found", set `GEMINI_MODEL` to a current model.
 - Gemini free-tier rate limits and daily quotas apply; when they are exhausted the step fails with a clear message after its retries.
 - RAG uses keyword (BM25) retrieval, not embeddings, so it matches words rather than meaning; only text files are supported (no PDF), and a `rag_query` searches up to the 50 newest documents (first 200,000 characters of each).
 - Only two tools are available (`calculator`, `get_current_time`), and tool calling cannot be combined with JSON mode in one Gemini request (handled with a second call).
@@ -341,8 +328,6 @@ curl -X POST https://agent-workflow-builder.onrender.com/webhook-trigger/<workfl
 - [ ] Real Slack / email delivery for `notify` and a target-table insert for `db_write`
 - [ ] True branching for `conditional_branch`
 - [ ] Frontend screens for triggers, run history and step editing/reordering
-- [ ] Atomic quota reservation
-- [ ] Frontend and end-to-end tests (backend unit tests are included)
 
 ---
 

@@ -3,7 +3,7 @@ const { withRetry } = require('./retry');
 const { LlmError } = require('./errors');
 
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-const DEFAULT_MODEL = 'gemini-2.5-flash'; 
+const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 function getSettings(env = process.env) {
   return {
     apiKey: env.GEMINI_API_KEY || env.LLM_API_KEY || '',
@@ -16,7 +16,7 @@ function getSettings(env = process.env) {
 function redact(text, apiKey) {
   let s = String(text || '');
   if (apiKey) s = s.split(apiKey).join('[redacted]');
-  return s.slice(0, 200);
+  return s.slice(0, 300);
 }
 
 
