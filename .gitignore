@@ -3,11 +3,6 @@ node_modules/
 dist/
 .env.local
 
-<<<<<<< HEAD
 # Hasura CLI config can carry an admin_secret; never commit it
 hasura/config.yaml
 hasura/hasura.exe
-=======
-
-hasura/config.yaml
->>>>>>> 2fa32a6cec8f13fc291810e86027aa9f6fccc21d
