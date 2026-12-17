@@ -15,10 +15,8 @@ actions:
       - role: user
 custom_types:
   enums: []
-  input_objects:
-    - name: SampleInput
+  input_objects: []
   objects:
-    - name: SampleOutput
     - name: TriggerWorkflowRunOutput
     - name: ApproveStepOutput
   scalars: []

@@ -11,8 +11,6 @@ function tokenize(text) {
     .map((t) => (t.length > 3 && t.endsWith('s') ? t.slice(0, -1) : t));
 }
 
-// Splits text into ~size-character chunks along paragraph boundaries; paragraphs longer
-// than `size` are cut into overlapping windows.
 function chunkText(text, size = 800, overlap = 100) {
   const paragraphs = String(text || '').replace(/\r\n/g, '\n').split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
   const pieces = [];
@@ -33,7 +31,6 @@ function chunkText(text, size = 800, overlap = 100) {
   return chunks;
 }
 
-// docs: [{ id, name, content }] -> flat chunk list
 function buildChunks(docs, size, overlap) {
   const out = [];
   for (const doc of docs) {
@@ -44,7 +41,6 @@ function buildChunks(docs, size, overlap) {
   return out;
 }
 
-// BM25 ranking. Returns up to topK chunks with score > 0, best first.
 function retrieve(query, chunks, topK = 3) {
   const terms = [...new Set(tokenize(query))];
   if (!terms.length || !chunks.length) return [];

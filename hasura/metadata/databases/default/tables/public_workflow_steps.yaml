@@ -56,3 +56,84 @@ select_permissions:
               user_id:
                 _eq: X-Hasura-User-Id
     comment: ""
+update_permissions:
+  - role: user
+    permission:
+      columns:
+        - config
+        - step_order
+        - step_type
+      filter:
+        _or:
+          - workflow:
+              organization:
+                org_members:
+                  _and:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - role:
+                        _eq: owner
+          - _and:
+              - workflow:
+                  organization:
+                    org_members:
+                      _and:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - role:
+                            _eq: editor
+              - step_type:
+                  _nin:
+                    - db_write
+                    - notify
+      check:
+        _or:
+          - workflow:
+              organization:
+                org_members:
+                  _and:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - role:
+                        _eq: owner
+          - _and:
+              - workflow:
+                  organization:
+                    org_members:
+                      _and:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - role:
+                            _eq: editor
+              - step_type:
+                  _nin:
+                    - db_write
+                    - notify
+    comment: ""
+delete_permissions:
+  - role: user
+    permission:
+      filter:
+        _or:
+          - workflow:
+              organization:
+                org_members:
+                  _and:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - role:
+                        _eq: owner
+          - _and:
+              - workflow:
+                  organization:
+                    org_members:
+                      _and:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - role:
+                            _eq: editor
+              - step_type:
+                  _nin:
+                    - db_write
+                    - notify
+    comment: ""

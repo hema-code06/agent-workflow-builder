@@ -10,15 +10,6 @@ type Mutation {
   ): TriggerWorkflowRunOutput
 }
 
-input SampleInput {
-  username: String!
-  password: String!
-}
-
-type SampleOutput {
-  accessToken: String!
-}
-
 type TriggerWorkflowRunOutput {
   run_id: uuid
   status: String

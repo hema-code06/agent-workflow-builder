@@ -40,10 +40,10 @@ select_permissions:
   - role: user
     permission:
       columns:
-        - config
-        - trigger_type
         - created_at
+        - has_secret
         - id
+        - trigger_type
         - workflow_id
       filter:
         workflow:
@@ -51,4 +51,29 @@ select_permissions:
             org_members:
               user_id:
                 _eq: X-Hasura-User-Id
+    comment: ""
+delete_permissions:
+  - role: user
+    permission:
+      filter:
+        _or:
+          - workflow:
+              organization:
+                org_members:
+                  _and:
+                    - user_id:
+                        _eq: X-Hasura-User-Id
+                    - role:
+                        _eq: owner
+          - _and:
+              - workflow:
+                  organization:
+                    org_members:
+                      _and:
+                        - user_id:
+                            _eq: X-Hasura-User-Id
+                        - role:
+                            _eq: editor
+              - trigger_type:
+                  _neq: webhook
     comment: ""
